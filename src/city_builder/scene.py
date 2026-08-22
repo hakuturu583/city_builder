@@ -389,7 +389,61 @@ def _textures_an_engine_reads(folder: str) -> int:
     return written
 
 
-def export_fbx(path: str) -> None:
+#: What each build group has to be called for CARLA to understand the FBX.
+#:
+#: A CARLA map package carries its semantics in the *names of the meshes* —
+#: there is no other channel. The import commandlets match substrings against
+#: RoadRunner's convention (``SSTags.h``: ``Road_Road``, ``Road_Marking``,
+#: ``Road_Curb``, ``Road_Gutter``, ``Road_Sidewalk``, ``Road_Grass``,
+#: ``Terrain``; each also in the plural ``Roads_...`` form), sort the meshes
+#: into folders by it (``MoveAssetsCommandlet.cpp``), and the runtime tagger
+#: then reads the semantic-segmentation label off the folder
+#: (``Tagger.cpp:GetLabelByFolderName``). Anything unrecognised lands in
+#: ``Terrain`` — which is why the buildings, trees and poles below still get
+#: honest names: the road pipeline cannot label them (CARLA expects props to
+#: arrive separately), but a person moving them by hand can.
+AS_CARLA = {
+    # the road family: recognised, foldered, and labelled by the pipeline
+    "Roads": "Road_Road_Roads",
+    "Junctions": "Road_Road_Junctions",
+    "Crosswalks": "Road_Road_Crosswalks",
+    "RoadInfill": "Road_Road_RoadInfill",
+    "LaneMarkings": "Road_Marking_LaneMarkings",
+    "StopLines": "Road_Marking_StopLines",
+    "CrosswalkStripes": "Road_Marking_CrosswalkStripes",
+    "Curbs": "Road_Curb_Curbs",
+    "Walkways": "Road_Sidewalk_Walkways",
+    "Ground": "Terrain_Ground",
+    "Water": "Terrain_Water",
+    # recognised only as Terrain by the map pipeline; named for the person
+    # (and for Tagger's folder names, should they be re-sorted as props)
+    "Buildings": "Building_Buildings",
+    "Roofs": "Building_Roofs",
+    "Trees": "Vegetation_Trees",
+    "TreeTrunks": "Vegetation_TreeTrunks",
+    "Poles": "Pole_Poles",
+    "Fences": "Fence_Fences",
+    "ViaductDecks": "Bridge_ViaductDecks",
+    "ViaductParapets": "Bridge_ViaductParapets",
+    "ViaductPiers": "Bridge_ViaductPiers",
+}
+
+
+def carla_name(group: str) -> str:
+    """The CARLA-recognised mesh name for a build group.
+
+    Substring-matched on CARLA's side, so the group survives as a suffix. Two
+    hazards are contractual: a name containing ``light`` or ``sign`` (any
+    case) is treated as a lamp or a traffic sign by the cooking commandlet,
+    and a name matching none of the road tags is filed under Terrain.
+    """
+    name = AS_CARLA.get(group, f"Terrain_{group}")
+    lowered = name.lower()
+    assert "light" not in lowered and "sign" not in lowered, name
+    return name
+
+
+def export_fbx(path: str, *, carla_names: bool = True) -> None:
     """Write the scene as FBX.
 
     Custom properties ride along, which is how ``cb_class`` / ``cb_paint``
@@ -399,7 +453,20 @@ def export_fbx(path: str) -> None:
     ``COLOR_0`` would tint the asset, which is the thing
     :func:`tag_object` avoids. Use glTF where the mask matters.
 
-    The textures are rewritten as PNG first; see :func:`_textures_an_engine_reads`.
+    With ``carla_names`` the meshes are exported under the names CARLA's map
+    ingestion matches on (see :data:`AS_CARLA`) — the FBX node name becomes
+    the Unreal asset name, and the asset name is the only thing the pipeline
+    reads. The scene's own names come back afterwards; nothing else in the
+    package looks up objects mid-export, but leaving a scene renamed would
+    break the next stage that does. Collision needs nothing from us: the
+    cooking commandlet sets complex-as-simple on every imported map mesh, so
+    the render mesh is the collider and no ``UCX_`` bodies are wanted.
+
+    The textures are rewritten as PNG first; see
+    :func:`_textures_an_engine_reads`. CARLA replaces them with its own road
+    materials unless the package says ``"use_carla_materials": false`` — with
+    our painted carriageway that flag is the difference between keeping the
+    lane paint and losing it.
     """
     import bpy
 
@@ -407,17 +474,35 @@ def export_fbx(path: str) -> None:
     if directory:
         os.makedirs(directory, exist_ok=True)
     _textures_an_engine_reads(os.path.join(directory or ".", "textures"))
-    bpy.ops.export_scene.fbx(
-        filepath=os.path.abspath(path),
-        use_active_collection=False,
-        object_types={"MESH", "EMPTY"},
-        mesh_smooth_type="FACE",
-        use_custom_props=True,  # cb_class / cb_paint / cb_pass_index
-        path_mode="COPY",       # pack the texture pages beside it
-        embed_textures=True,
-        axis_forward="-Z",
-        axis_up="Y",            # what Unreal and Unity expect
-    )
+
+    worn = []
+    if carla_names:
+        for obj in bpy.data.objects:
+            group = obj.get("cb_class")
+            if obj.type != "MESH" or not group:
+                continue
+            worn.append((obj, obj.name, obj.data.name))
+            fit = carla_name(str(group))
+            # Both names: Unreal takes the asset name from the node, but a
+            # re-import through other tools reads the mesh datablock.
+            obj.name = fit
+            obj.data.name = fit
+    try:
+        bpy.ops.export_scene.fbx(
+            filepath=os.path.abspath(path),
+            use_active_collection=False,
+            object_types={"MESH", "EMPTY"},
+            mesh_smooth_type="FACE",
+            use_custom_props=True,  # cb_class / cb_paint / cb_pass_index
+            path_mode="COPY",       # pack the texture pages beside it
+            embed_textures=True,
+            axis_forward="-Z",
+            axis_up="Y",            # what Unreal and Unity expect
+        )
+    finally:
+        for obj, name, data_name in worn:
+            obj.name = name
+            obj.data.name = data_name
     print(f"[scene] wrote {path}")
 
 
