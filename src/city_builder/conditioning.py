@@ -352,8 +352,15 @@ def flatten_for_depth() -> None:
     render.image_settings.exr_codec = "ZIP"
 
 
-def cameras_along(path_length: int, width: int, height: int) -> list[Camera]:
-    """The scene camera's pose at each frame of the animation it is keyed to."""
+def cameras_along(path_length: int, width: int, height: int,
+                  lens_mm: float | None = None) -> list[Camera]:
+    """The scene camera's pose at each frame of the animation it is keyed to.
+
+    ``lens_mm`` overrides the scene camera's own lens for the intrinsics: an
+    overscanned render widens the scene lens so the canvas grows at constant
+    pixel density, but the cameras it reports downstream describe the centred
+    crop — the original framing under the original lens.
+    """
     import bpy
 
     scene = bpy.context.scene
@@ -361,7 +368,7 @@ def cameras_along(path_length: int, width: int, height: int) -> list[Camera]:
     if camera is None:
         raise RuntimeError("no camera in the scene to read poses from")
 
-    lens = camera.data.lens
+    lens = lens_mm if lens_mm is not None else camera.data.lens
     matrix = intrinsics(width, height, lens)
     out = []
     for frame in range(1, path_length + 1):
