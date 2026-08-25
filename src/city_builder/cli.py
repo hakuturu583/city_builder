@@ -6,6 +6,7 @@ import os
 
 import click
 
+from .pipeline import DEFAULT_STAGES as PIPELINE_DEFAULTS
 from .pipeline import STAGES as PIPELINE_STAGES
 
 
@@ -498,6 +499,16 @@ def styles_command():
 @click.option("--samples", type=int, default=24)
 @click.option("--engine", type=click.Choice(["eevee", "cycles"]), default="eevee")
 @click.option("--route-seed", type=int, default=0, help="Which route the search settles on")
+@click.option("--depth-dir", default=None,
+              help="Also render metric depth, one float EXR per frame, for a "
+                   "depth-conditioned video model")
+@click.option("--cameras", "cameras_path", default=None,
+              help="Also write the camera pose of every frame as JSON, for "
+                   "anything distilling the video back into 3D")
+@click.option("--segmentation-dir", default=None,
+              help="Also render which surface class every pixel is, as flat "
+                   "colour. Build with --marking-geometry, or the lane markings "
+                   "are baked into the road and cannot be told from it")
 @click.option("--quiet", is_flag=True)
 def drive_command(input_path, scene_path, output_path, quiet, **kwargs):
     """Drive a camera along the roads and render it to a video.
@@ -715,13 +726,27 @@ def make_command(input_path, out_dir, config_path, facade_dir, road_texture, gro
 @click.argument("input_path", type=click.Path(exists=True))
 @click.option("--out", "out_dir", required=True, help="Everything is written here")
 @click.option("--config", "config_path", default=None, help="A city_builder config YAML")
-@click.option("--stages", default=",".join(PIPELINE_STAGES),
-              help="Which stages to run, comma separated: " + ", ".join(PIPELINE_STAGES))
+@click.option("--stages", default=",".join(PIPELINE_DEFAULTS),
+              help="Which stages to run, comma separated: "
+                   + ", ".join(PIPELINE_STAGES)
+                   + ". `reconstruct` is not on by default: it wants TRELLIS.2, "
+                     "sixteen gigabytes of weights and five CUDA extensions, and "
+                     "the massing it replaces is already procedural")
 @click.option("--force", default="", help="Stages to run again even though their output is there")
 @click.option("--cell", type=float, default=None, help="Ground grid spacing (m)")
 @click.option("--relief/--no-relief", default=None, help="Invent terrain between the roads")
 @click.option("--elevation-model", is_flag=True, help="Take the terrain's shape from a survey")
 @click.option("--resolution", type=click.Choice(["512", "1024", "1024_cascade"]), default=None)
+@click.option("--envelope", is_flag=True,
+              help="Generate inside each plot's own prism instead of photographing "
+                   "its massing and fitting the result back")
+@click.option("--envelope-subjects", type=int, default=None,
+              help="How many building photographs the street shares")
+@click.option("--eave-room", type=float, default=None,
+              help="Room in plan beyond the walls for the roof to overhang (m)")
+@click.option("--roof-room", type=float, default=None,
+              help="Room in section above the block height for the roof to rise, "
+                   "as a fraction of it")
 @click.option("--brush-up", type=float, default=None)
 @click.option("--keep-below", type=float, default=None,
               help="Footprint IoU under which a reconstruction is not used")
@@ -729,16 +754,24 @@ def make_command(input_path, out_dir, config_path, facade_dir, road_texture, gro
 @click.option("--limit", type=int, default=None, help="Only the N biggest plots")
 @click.option("--seed", type=int, default=None)
 @click.option("--no-renders", is_flag=True)
+@click.option("--fbx", is_flag=True,
+              help="Also export scene.fbx, Y up with the textures embedded, for "
+                   "Unreal or Unity")
 @click.option("--quiet", is_flag=True)
 def pipeline_command(input_path, out_dir, config_path, stages, force, quiet, **overrides):
-    """A Lanelet2 map to a textured, reconstructed city, in one run.
+    """A Lanelet2 map to a textured city, in one run.
 
     Ground and terrain, then the tiles the massing wears, then a facade family
-    per floor count the map produced, then TRELLIS.2 over every plot, then the
-    scene. Each stage is skipped when its output is already there, so an
-    interrupted run continues where it stopped.
+    per floor count the map produced, then the scene. Each stage is skipped when
+    its output is already there, so an interrupted run continues where it
+    stopped.
 
-    **Stages 2-4 need a GPU**, TRELLIS.2 and a diffusion stack; `--stages
+    `reconstruct` — TRELLIS.2, a model per building — is a stage but not a
+    default one. Name it in `--stages` to run it; it wants sixteen gigabytes of
+    weights and five compiled CUDA extensions, and what it replaces is massing
+    that is already procedural.
+
+    **`materials` and `facades` need a GPU** and a diffusion stack; `--stages
     ground,scene` runs the geometry alone.
     """
     from .config import CityConfig
@@ -754,6 +787,8 @@ def pipeline_command(input_path, out_dir, config_path, stages, force, quiet, **o
         recipe.renders = False
     if overrides.pop("elevation_model", False):
         recipe.elevation_model = True
+    if overrides.pop("envelope", False):
+        recipe.envelope = True
     for name, value in overrides.items():
         if value is not None:
             setattr(recipe, name, value)
@@ -771,3 +806,44 @@ def pipeline_command(input_path, out_dir, config_path, stages, force, quiet, **o
         click.echo(f"  {stage:<12} {got.get('seconds', 0):>7.1f}s  "
                    + ", ".join(f"{k}={v}" for k, v in got.items()
                                if k != "seconds" and not isinstance(v, (list, dict))))
+
+
+@main.command("splat")
+@click.option("--input", "input_path", required=True,
+              help="Mesh to sample: a .glb or .obj, e.g. a reconstruction or scene.glb")
+@click.option("--output", "output_path", required=True, help="Where to write the .ply")
+@click.option("--density", type=float, default=400.0,
+              help="Gaussians per m2 of surface")
+@click.option("--count", type=int, default=None,
+              help="An exact budget instead, split over the meshes by area")
+@click.option("--spread", type=float, default=1.0,
+              help="Disc radius as a multiple of the spacing; below 1.0 shows holes")
+@click.option("--thickness", type=float, default=0.05,
+              help="The flattened axis, as a fraction of the disc radius")
+@click.option("--opacity", type=float, default=0.99)
+@click.option("--seed", type=int, default=0)
+@click.option("--preview", "preview_path", default=None,
+              help="Also rasterise the cloud to this PNG (needs a GPU and gsplat)")
+@click.option("--elevation", type=float, default=35.0, help="Preview camera, degrees")
+@click.option("--azimuth", type=float, default=45.0, help="Preview camera, degrees")
+@click.option("--up", type=click.Choice(["auto", "x", "y", "z"]), default="auto",
+              help="Which axis the preview treats as vertical; auto reads it from "
+                   "the format, glTF being Y-up and everything else Z-up")
+def splat_command(input_path, output_path, density, count, spread, thickness,
+                  opacity, seed, preview_path, elevation, azimuth, up):
+    """Convert a mesh to 3D Gaussian Splatting by sampling its surface."""
+    from .splat import SplatOptions, from_mesh_file, render, write_ply
+
+    options = SplatOptions(density=density, count=count, spread=spread,
+                           thickness=thickness, opacity=opacity, seed=seed)
+    cloud = from_mesh_file(input_path, options=options)
+    write_ply(output_path, cloud)
+    click.echo(f"wrote {output_path}  {len(cloud['means'])} gaussian(s) over "
+               f"{cloud['area']:.1f} m2 of surface from {cloud['meshes']} mesh(es), "
+               f"disc radius {cloud['radius'] * 100:.1f} cm")
+
+    if preview_path:
+        if up == "auto":
+            up = "y" if input_path.lower().endswith((".glb", ".gltf")) else "z"
+        render(cloud, preview_path, elevation=elevation, azimuth=azimuth, up=up)
+        click.echo(f"wrote {preview_path}  (vertical axis: {up})")

@@ -62,6 +62,13 @@ def build_materials() -> dict[str, object]:
         # below anything else in this list, which is what makes it reflect.
         "water": _material("CityWater", (0.02, 0.04, 0.05), 0.06, 0.7),
         "fence": _material("CityFence", (0.30, 0.31, 0.30), 0.45, 0.4),
+        # A street tree's canopy. Given a colour of its own rather than sharing
+        # the ground's, because a splat nobody's camera reached keeps whatever
+        # the mesh gave it — and foliage that starts as bare earth reads as a
+        # dead grey lump wherever the bake did not reach, which on the
+        # t-junction was a quarter of everything three to nine metres up.
+        "foliage": _material("CityFoliage", (0.13, 0.22, 0.09), 0.90),
+        "bark": _material("CityBark", (0.16, 0.11, 0.07), 0.95),
     }
 
 
@@ -343,7 +350,100 @@ def export_glb(path: str) -> None:
     print(f"[scene] wrote {path}")
 
 
-def export_fbx(path: str) -> None:
+def _textures_an_engine_reads(folder: str) -> int:
+    """Rewrite every texture as PNG, and return how many had to be.
+
+    FBX embeds the texture *file*, byte for byte, whatever it happens to be —
+    the exporter does not transcode. The reconstructions arrive as GLBs written
+    with ``extension_webp=True``, so their pages come into Blender as packed
+    WebP with no filename to speak of (``.001``, ``.002``, …), and a district
+    of them exported straight to FBX carries forty images no engine can decode.
+    What that looks like on the other side is magenta.
+
+    Blender can decode them, which is why this is invisible until the file
+    leaves. The glTF path is unaffected and keeps its WebP.
+    """
+    import bpy
+
+    written = 0
+    for index, image in enumerate(bpy.data.images):
+        if image.size[0] == 0 and not image.packed_file:
+            continue  # a broken reference; the exporter will skip it too
+        readable = image.file_format in {"PNG", "JPEG", "TARGA", "BMP"}
+        if readable and image.filepath_raw and not image.packed_file:
+            continue
+        os.makedirs(folder, exist_ok=True)
+        name = bpy.path.clean_name(image.name) or "texture"
+        image.file_format = "PNG"
+        image.filepath_raw = os.path.join(folder, f"{index:03d}_{name}.png")
+        image.save()
+        if image.packed_file:
+            # REMOVE, not WRITE_LOCAL: writing it out writes the *packed* bytes,
+            # which are the WebP this is here to get rid of, and repoints the
+            # image at them. The PNG has just been saved; drop the pack and let
+            # the file stand.
+            image.unpack(method="REMOVE")
+        written += 1
+    if written:
+        print(f"[scene] {written} texture(s) rewritten as PNG for FBX")
+    return written
+
+
+#: What each build group has to be called for CARLA to understand the FBX.
+#:
+#: A CARLA map package carries its semantics in the *names of the meshes* —
+#: there is no other channel. The import commandlets match substrings against
+#: RoadRunner's convention (``SSTags.h``: ``Road_Road``, ``Road_Marking``,
+#: ``Road_Curb``, ``Road_Gutter``, ``Road_Sidewalk``, ``Road_Grass``,
+#: ``Terrain``; each also in the plural ``Roads_...`` form), sort the meshes
+#: into folders by it (``MoveAssetsCommandlet.cpp``), and the runtime tagger
+#: then reads the semantic-segmentation label off the folder
+#: (``Tagger.cpp:GetLabelByFolderName``). Anything unrecognised lands in
+#: ``Terrain`` — which is why the buildings, trees and poles below still get
+#: honest names: the road pipeline cannot label them (CARLA expects props to
+#: arrive separately), but a person moving them by hand can.
+AS_CARLA = {
+    # the road family: recognised, foldered, and labelled by the pipeline
+    "Roads": "Road_Road_Roads",
+    "Junctions": "Road_Road_Junctions",
+    "Crosswalks": "Road_Road_Crosswalks",
+    "RoadInfill": "Road_Road_RoadInfill",
+    "LaneMarkings": "Road_Marking_LaneMarkings",
+    "StopLines": "Road_Marking_StopLines",
+    "CrosswalkStripes": "Road_Marking_CrosswalkStripes",
+    "Curbs": "Road_Curb_Curbs",
+    "Walkways": "Road_Sidewalk_Walkways",
+    "Ground": "Terrain_Ground",
+    "Water": "Terrain_Water",
+    # recognised only as Terrain by the map pipeline; named for the person
+    # (and for Tagger's folder names, should they be re-sorted as props)
+    "Buildings": "Building_Buildings",
+    "Roofs": "Building_Roofs",
+    "Trees": "Vegetation_Trees",
+    "TreeTrunks": "Vegetation_TreeTrunks",
+    "Poles": "Pole_Poles",
+    "Fences": "Fence_Fences",
+    "ViaductDecks": "Bridge_ViaductDecks",
+    "ViaductParapets": "Bridge_ViaductParapets",
+    "ViaductPiers": "Bridge_ViaductPiers",
+}
+
+
+def carla_name(group: str) -> str:
+    """The CARLA-recognised mesh name for a build group.
+
+    Substring-matched on CARLA's side, so the group survives as a suffix. Two
+    hazards are contractual: a name containing ``light`` or ``sign`` (any
+    case) is treated as a lamp or a traffic sign by the cooking commandlet,
+    and a name matching none of the road tags is filed under Terrain.
+    """
+    name = AS_CARLA.get(group, f"Terrain_{group}")
+    lowered = name.lower()
+    assert "light" not in lowered and "sign" not in lowered, name
+    return name
+
+
+def export_fbx(path: str, *, carla_names: bool = True) -> None:
     """Write the scene as FBX.
 
     Custom properties ride along, which is how ``cb_class`` / ``cb_paint``
@@ -352,23 +452,57 @@ def export_fbx(path: str) -> None:
     does not survive — FBX carries one vertex colour set and calling it
     ``COLOR_0`` would tint the asset, which is the thing
     :func:`tag_object` avoids. Use glTF where the mask matters.
+
+    With ``carla_names`` the meshes are exported under the names CARLA's map
+    ingestion matches on (see :data:`AS_CARLA`) — the FBX node name becomes
+    the Unreal asset name, and the asset name is the only thing the pipeline
+    reads. The scene's own names come back afterwards; nothing else in the
+    package looks up objects mid-export, but leaving a scene renamed would
+    break the next stage that does. Collision needs nothing from us: the
+    cooking commandlet sets complex-as-simple on every imported map mesh, so
+    the render mesh is the collider and no ``UCX_`` bodies are wanted.
+
+    The textures are rewritten as PNG first; see
+    :func:`_textures_an_engine_reads`. CARLA replaces them with its own road
+    materials unless the package says ``"use_carla_materials": false`` — with
+    our painted carriageway that flag is the difference between keeping the
+    lane paint and losing it.
     """
     import bpy
 
     directory = os.path.dirname(os.path.abspath(path))
     if directory:
         os.makedirs(directory, exist_ok=True)
-    bpy.ops.export_scene.fbx(
-        filepath=os.path.abspath(path),
-        use_active_collection=False,
-        object_types={"MESH", "EMPTY"},
-        mesh_smooth_type="FACE",
-        use_custom_props=True,  # cb_class / cb_paint / cb_pass_index
-        path_mode="COPY",       # pack the texture pages beside it
-        embed_textures=True,
-        axis_forward="-Z",
-        axis_up="Y",            # what Unreal and Unity expect
-    )
+    _textures_an_engine_reads(os.path.join(directory or ".", "textures"))
+
+    worn = []
+    if carla_names:
+        for obj in bpy.data.objects:
+            group = obj.get("cb_class")
+            if obj.type != "MESH" or not group:
+                continue
+            worn.append((obj, obj.name, obj.data.name))
+            fit = carla_name(str(group))
+            # Both names: Unreal takes the asset name from the node, but a
+            # re-import through other tools reads the mesh datablock.
+            obj.name = fit
+            obj.data.name = fit
+    try:
+        bpy.ops.export_scene.fbx(
+            filepath=os.path.abspath(path),
+            use_active_collection=False,
+            object_types={"MESH", "EMPTY"},
+            mesh_smooth_type="FACE",
+            use_custom_props=True,  # cb_class / cb_paint / cb_pass_index
+            path_mode="COPY",       # pack the texture pages beside it
+            embed_textures=True,
+            axis_forward="-Z",
+            axis_up="Y",            # what Unreal and Unity expect
+        )
+    finally:
+        for obj, name, data_name in worn:
+            obj.name = name
+            obj.data.name = data_name
     print(f"[scene] wrote {path}")
 
 
@@ -565,49 +699,73 @@ def render_animation(output_path: str, *, frames: int, fps: int = 30,
 # ---------------------------------------------------------------------------
 
 
+def painted_page(page_path: str, asphalt, paint, asphalt_image: str | None = None) -> str:
+    """The mask page with the asphalt already under it, written beside it.
+
+    A mask driving the factor of a mix is the natural way to say "paint here",
+    and it renders correctly in Blender. glTF cannot say it: a material there
+    carries one base-colour image, so an exporter walking this graph takes the
+    only image it can use — the mask — and every carriageway leaves the scene as
+    white lines on black. Measured on a T junction, the exported road texture
+    came out at a mean of 0.001, and everything downstream believed it: the
+    splat cloud started black, the seed showed a black road to the next pass,
+    and the generator painted the black asphalt it was being shown.
+
+    So the composite is done once, in image space, and the result is a single
+    image any format can carry. ``asphalt_image`` contributes its average tone
+    rather than its tiling: the page and the tile are laid out on different UVs,
+    and inventing a repeat count here would be a claim about scale that nothing
+    checked. The tile's detail is the texturing pass's job anyway.
+    """
+    import numpy as np
+    from PIL import Image
+
+    from .conditioning import to_srgb
+
+    out = os.path.splitext(page_path)[0] + "_on_asphalt.png"
+    # Both carriageway objects share the page list, so every page is asked for
+    # once per object with identical inputs — and a 4096-square composite is a
+    # few seconds each. The inputs are files and constants, so file mtimes
+    # answer whether the work is already done.
+    sources = [page_path] + ([asphalt_image] if asphalt_image else [])
+    if os.path.exists(out) and all(
+            os.path.getmtime(out) >= os.path.getmtime(src) for src in sources):
+        return out
+
+    mask = np.asarray(Image.open(page_path).convert("L"), dtype=np.float32) / 255.0
+    under = to_srgb(np.asarray(asphalt, dtype=np.float32)[:3])
+    if asphalt_image:
+        # Already an sRGB file, so its average is already in the page's space.
+        tile = np.asarray(Image.open(asphalt_image).convert("RGB"), dtype=np.float32) / 255.0
+        under = tile.reshape(-1, 3).mean(0)
+    over = to_srgb(np.asarray(paint, dtype=np.float32)[:3])
+
+    blended = under[None, None, :] * (1.0 - mask[..., None]) + over[None, None, :] * mask[..., None]
+    Image.fromarray((np.clip(blended, 0.0, 1.0) * 255).astype("uint8")).save(out)
+    return out
+
+
 def marking_material(name: str, page_path: str, options, *, asphalt=(0.055, 0.055, 0.058),
                      asphalt_image: str | None = None, tile_metres: float = 12.0):
-    """Asphalt with the paint mixed over it, from a mask page.
+    """Asphalt with the paint already over it, from a mask page.
 
-    One image, one mix. The mask is the whole point: it is also the record of
-    what a texturing pass may repaint, so it stays a channel rather than being
-    flattened into the colour.
+    One image. The mask is still the record of what a texturing pass may
+    repaint — it stays on disk as the page it came from — but the material
+    carries the composite, because a mix driven by a mask survives Blender and
+    does not survive export. See :func:`painted_page`.
     """
     import bpy
 
     mat, nodes, links, bsdf = _material_nodes(name)
 
-    mask = nodes.new("ShaderNodeTexImage")
-    mask.location = (-700, 200)
-    mask.image = bpy.data.images.load(os.path.abspath(page_path))
-    mask.image.colorspace_settings.name = "Non-Color"  # it is a mask, not a colour
-    mask.extension = "CLIP"
-    mask.interpolation = "Linear"
+    surface = nodes.new("ShaderNodeTexImage")
+    surface.location = (-400, 0)
+    surface.image = bpy.data.images.load(
+        os.path.abspath(painted_page(page_path, asphalt, options.colour, asphalt_image)))
+    surface.extension = "CLIP"
+    surface.interpolation = "Linear"
 
-    base = nodes.new("ShaderNodeMixRGB") if "ShaderNodeMixRGB" in dir(bpy.types) else nodes.new("ShaderNodeMix")
-    base.location = (-250, 0)
-    if base.bl_idname == "ShaderNodeMix":
-        base.data_type = "RGBA"
-        factor, colour_a, colour_b, result = base.inputs[0], base.inputs[6], base.inputs[7], base.outputs[2]
-    else:
-        factor, colour_a, colour_b, result = base.inputs[0], base.inputs[1], base.inputs[2], base.outputs[0]
-
-    if asphalt_image:
-        surface = nodes.new("ShaderNodeTexImage")
-        surface.location = (-700, -200)
-        surface.image = bpy.data.images.load(os.path.abspath(asphalt_image))
-        surface.extension = "REPEAT"
-        coords = nodes.new("ShaderNodeUVMap")
-        coords.location = (-900, -200)
-        coords.uv_map = "AsphaltUV"
-        links.new(coords.outputs["UV"], surface.inputs["Vector"])
-        links.new(surface.outputs["Color"], colour_a)
-    else:
-        colour_a.default_value = (*asphalt, 1.0)
-
-    colour_b.default_value = (*options.colour, 1.0)
-    links.new(mask.outputs["Color"], factor)
-    links.new(result, bsdf.inputs["Base Color"])
+    links.new(surface.outputs["Color"], bsdf.inputs["Base Color"])
     bsdf.inputs["Roughness"].default_value = 0.85
     return mat
 

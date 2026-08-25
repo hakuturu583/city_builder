@@ -40,7 +40,26 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
+#: Every stage there is. `reconstruct` is not in :data:`DEFAULT_STAGES` — see
+#: there for why — but naming it explicitly still runs it.
 STAGES = ("ground", "materials", "facades", "reconstruct", "scene")
+
+#: What a run does when nobody says otherwise.
+#:
+#: TRELLIS.2 is out of it. What it contributed was a shape per building and a
+#: PBR texture, and both ends of that have been taken over. The massing variety
+#: is procedural and always was — `massing.py` says so in its own first
+#: paragraph, that the variety is built and only the surfaces are asked for —
+#: and the surfaces now come from a depth- and class-conditioned video model
+#: distilled into the splat cloud, which is 3D-consistent in a way a per-building
+#: reconstruction never was. Measured on this map, a photoreal district came out
+#: of an untextured, purely procedural scene with no reconstruction in it at all.
+#:
+#: What it still uniquely bought was non-prismatic geometry — a curved corner, a
+#: roof a plan operation cannot cut — against sixteen gigabytes of weights, five
+#: CUDA extensions and about a minute and a half per building. At street level
+#: that is not visible, so it is opt-in rather than default.
+DEFAULT_STAGES = ("ground", "materials", "facades", "scene")
 
 # What each ground cover class looks like. Written here rather than in
 # `cover.py` because they are prompts for one particular image model, and the
@@ -67,6 +86,22 @@ COVER_PROMPTS: dict[str, str] = {
 
 ROOF_PROMPT = ("top-down photograph of grey Japanese kawara roof tiles in even courses, "
                "overcast daylight, seamless texture")
+
+# Beside the roof rather than in `COVER_PROMPTS`, and for the same reason the
+# roof is: the cover table is what lies *between* the roads, and a tile put in
+# there gets laid on the ground. This one goes on the canopies of street trees,
+# which the bake often cannot reach — a quarter of everything three to nine
+# metres up on the t-junction — and a canopy left the colour of bare earth is a
+# dead grey lump in every view that did not.
+FOLIAGE_PROMPT = ("photograph of dense green deciduous tree leaves filling the frame, "
+                  "summer, overcast daylight, seamless texture")
+
+BARK_PROMPT = ("photograph of rough grey-brown tree bark filling the frame, "
+               "vertical fissures, overcast daylight, seamless texture")
+
+#: How many tiles a full materials stage makes: the ground cover, plus the
+#: three that are not ground — the roof, the canopy and the trunk.
+TILES_MADE = len(COVER_PROMPTS) + 3
 
 # "Seamless texture" is the phrase that gets a tileable image out of the model
 # and also the phrase that pulls it towards stock clipart, which arrives on a
@@ -122,6 +157,19 @@ class Recipe:
     control_scale: float = 1.2
 
     # --- reconstruction -------------------------------------------------
+    # Where the massing comes from. Left off, the plot's procedural block is
+    # photographed, brushed up by an image model, and the mesh that comes back
+    # is fitted onto the plot — 184 of 189 buildings at a mean footprint IoU of
+    # 0.917, bought with a yaw sweep, an anisotropic stretch and a seating pass.
+    # Turned on, the plot's own prism *is* the occupancy grid TRELLIS generates
+    # in, and the picture is only asked what the building is made of: 0.88
+    # uniform, nothing to stretch, and half the time per building. It is also
+    # the only one of the two where a photograph can be photoreal, because the
+    # picture no longer has to be a render of this particular block.
+    envelope: bool = False
+    envelope_subjects: int = 10   # how many photographs the street shares
+    eave_room: float = 0.6
+    roof_room: float = 0.4
     resolution: str = "512"
     brush_up: float = 0.55
     keep_below: float = 0.80
@@ -133,6 +181,10 @@ class Recipe:
     # --- scene ----------------------------------------------------------
     renders: bool = True
     glb: bool = True
+    # Off by default and glTF on, because glTF is what this package's own
+    # readers take and it carries the surface mask that FBX cannot. FBX is for
+    # handing the district to Unreal or Unity, which is a thing you ask for.
+    fbx: bool = False
 
     extra: dict[str, Any] = field(default_factory=dict)
 
@@ -237,7 +289,8 @@ def _materials(map_path, out_dir, config, recipe, state, *, force, verbose):
 
     tiles = os.path.join(out_dir, "tiles")
     os.makedirs(tiles, exist_ok=True)
-    wanted = {**COVER_PROMPTS, "kawara": ROOF_PROMPT}
+    wanted = {**COVER_PROMPTS, "kawara": ROOF_PROMPT,
+              "foliage": FOLIAGE_PROMPT, "bark": BARK_PROMPT}
     made, skipped, scores, poor = [], 0, {}, []
     for name, prompt in wanted.items():
         path = os.path.join(tiles, f"{name}.png")
@@ -261,6 +314,8 @@ def _materials(map_path, out_dir, config, recipe, state, *, force, verbose):
             print(f"[pipeline] {name}: blown {got['blown']:.3f}, sd {got['sd']:.1f}, "
                   f"seam {got['seam']:.2f}, x{got['tries']}{mark}")
     state["roof_texture"] = os.path.join(tiles, "kawara.png")
+    state["foliage_texture"] = os.path.join(tiles, "foliage.png")
+    state["bark_texture"] = os.path.join(tiles, "bark.png")
     return {"made": len(made), "kept": skipped, "unusable": poor, "tiles": scores}
 
 
@@ -341,12 +396,112 @@ def _reconstruct(map_path, out_dir, config, recipe, state, *, force, verbose):
     summary = district.rebuild(
         handle, models, facade_dir=_dir(out_dir, "facades"),
         roof_texture=_file(out_dir, "tiles", "kawara.png"),
+        foliage_texture=_file(out_dir, "tiles", "foliage.png"),
+        bark_texture=_file(out_dir, "tiles", "bark.png"),
         roof_tile_metres=recipe.roof_tile_metres, brush_up=recipe.brush_up,
         resolution=recipe.resolution, seed=recipe.seed, keep_below=recipe.keep_below,
         attempts=recipe.attempts, limit=recipe.limit, min_area=recipe.min_area,
+        photos=_photographs(out_dir, recipe, state, force=force, verbose=verbose),
+        eave_room=recipe.eave_room, roof_room=recipe.roof_room,
         marking_options=config.markings, verbose=verbose)
     state["ledger"] = ledger
     return {k: v for k, v in summary.items() if k != "buildings"}
+
+
+def _photographs(out_dir: str, recipe: Recipe, state, *, force, verbose):
+    """The street's shared photographs, drawn once — or ``None`` for the render path.
+
+    Cheap enough to be a step inside the reconstruction rather than a stage of
+    its own: a few dozen pictures against a hundred and eighty buildings. They
+    are kept on disk because the whole point is that they are shared, and a
+    resumed run that redrew them would change the material of every building it
+    had not got to yet.
+
+    One family per floor count, exactly as the facade sheets are and for the
+    same reason: the envelope sets the height and the picture sets everything
+    else, so a bungalow photographed for a three-storey plot comes back as a
+    bungalow nine metres tall.
+    """
+    if not recipe.envelope:
+        return None
+    from . import reconstruct as reconstruct_module
+
+    # Houses first, and in the proportion a suburb of 200 m2 plots is built
+    # in — see HOUSE_MIX, which repeats a subject to ask for more of it. The
+    # commercial subjects only come in if more are asked for than the
+    # residential mix has entries.
+    known = dict(reconstruct_module.BUILDING_SUBJECTS)
+    ordered = ([known[name] for name in reconstruct_module.HOUSE_MIX]
+               + [text for name, text in reconstruct_module.BUILDING_SUBJECTS
+                  if name not in reconstruct_module.HOUSE_SUBJECTS])
+    wanted = ordered[:max(1, recipe.envelope_subjects)]
+    floors = sorted(state.get("floors") or [1, 2, 3])
+    shapes = [name for name, _ratio, _phrase in reconstruct_module.PROPORTIONS]
+
+    where = os.path.join(out_dir, "subjects")
+    families: dict[str, list[str]] = {}
+    for row, (storeys, shape, _subject) in enumerate(
+            (n, p, s) for n in floors for p in shapes for s in wanted):
+        families.setdefault(f"{storeys}f_{shape}", []).append(
+            os.path.join(where, f"subject_{storeys}f_{shape}_{row:02d}.png"))
+    if all(os.path.exists(p) for group in families.values() for p in group) and not force:
+        # Re-measured rather than read off the filename: the name records what
+        # the prompt asked for and the family is what the picture turned out to
+        # be. Thirty-six PNGs is nothing to measure.
+        from PIL import Image
+
+        already = []
+        for key, group in families.items():
+            for path in group:
+                seen = Image.open(path).convert("RGB")
+                backdrop = reconstruct_module.backdrop_share(seen)
+                edge = reconstruct_module.touches_the_frame(seen)
+                already.append({
+                    "path": path, "floors": int(key.split("f_", 1)[0]),
+                    "aspect": reconstruct_module.silhouette_aspect(seen),
+                    "backdrop": backdrop, "edge": edge,
+                    # Re-checked, not remembered: the whole point of keeping
+                    # them on disk is that nothing about them is written down.
+                    "isolated": backdrop >= 0.25 and edge <= 0.08})
+        if verbose:
+            print(f"[pipeline] {len(already)} photograph(s) already drawn")
+        return _families(reconstruct_module.classify_by_aspect(already))
+
+    drawn = reconstruct_module.photographs(
+        wanted, where, floors=floors, proportions=shapes,
+        options=reconstruct_module.ImageOptions(seed=recipe.seed))
+    if verbose:
+        thin = [row for row in drawn if not row["isolated"]]
+        print(f"[pipeline] {len(drawn)} photograph(s) over floor counts {floors} "
+              f"and {len(shapes)} plan shape(s), backdrop "
+              f"{min(r['backdrop'] for r in drawn):.2f}-"
+              f"{max(r['backdrop'] for r in drawn):.2f}"
+              + (f", {len(thin)} still framed badly" if thin else ""))
+    state["photographs"] = drawn
+    return _families(drawn)
+
+
+def _families(drawn) -> dict[str, list[str]]:
+    """The drawn photographs, grouped by the family each turned out to be in.
+
+    A picture that never passed the framing checks is dropped, so long as its
+    family keeps somebody. :func:`~city_builder.reconstruct.photographs` keeps
+    the least bad of its tries rather than returning nothing, which is right
+    for one picture and wrong for a street: seven of thirty-six failed, and
+    what they reconstruct as is confetti, or a building with a lit interior
+    showing through the walls. A sibling of the same storey count and plan
+    shape is a much better answer than the least bad draw.
+    """
+    made: dict[str, list[str]] = {}
+    dropped: dict[str, list[str]] = {}
+    for row in drawn:
+        key = f"{int(row['floors'] or 0)}f_{row['proportion']}"
+        (made if row.get("isolated", True) else dropped).setdefault(
+            key, []).append(row["path"])
+    for key, group in dropped.items():
+        if key not in made:
+            made[key] = group
+    return made
 
 
 # ---------------------------------------------------------------------------
@@ -372,6 +527,8 @@ def _scene(map_path, out_dir, config, recipe, state, *, force, verbose):
         placed = district.place(
             handle, ledger, facade_dir=_dir(out_dir, "facades"),
             roof_texture=_file(out_dir, "tiles", "kawara.png"),
+        foliage_texture=_file(out_dir, "tiles", "foliage.png"),
+        bark_texture=_file(out_dir, "tiles", "bark.png"),
             roof_tile_metres=recipe.roof_tile_metres,
             cover_options=_cover(out_dir, config),
             cover_path=os.path.join(out_dir, "ground.png"),
@@ -380,6 +537,8 @@ def _scene(map_path, out_dir, config, recipe, state, *, force, verbose):
     else:
         build_scene(result, facade_dir=_dir(out_dir, "facades"),
                     roof_texture=_file(out_dir, "tiles", "kawara.png"),
+        foliage_texture=_file(out_dir, "tiles", "foliage.png"),
+        bark_texture=_file(out_dir, "tiles", "bark.png"),
                     roof_tile_metres=recipe.roof_tile_metres,
                     cover_options=_cover(out_dir, config),
                     cover_path=os.path.join(out_dir, "ground.png"),
@@ -401,6 +560,18 @@ def _write(out_dir: str, recipe: Recipe) -> list[str]:
         glb = os.path.join(out_dir, "scene.glb")
         scene_module.export_glb(glb)
         made.append(glb)
+    if recipe.fbx:
+        # Last, and its failure is not the run's. A district of reconstructions
+        # is a few hundred megabytes of texture and the FBX exporter packs a
+        # copy of every page into the file; on a full map that is the largest
+        # thing this pipeline writes, and the disk running out at the very end
+        # would otherwise throw away the scene the run just spent two hours on.
+        fbx = os.path.join(out_dir, "scene.fbx")
+        try:
+            scene_module.export_fbx(fbx)
+            made.append(fbx)
+        except (RuntimeError, OSError) as error:
+            print(f"[pipeline] the FBX was not written: {error}")
     return made
 
 

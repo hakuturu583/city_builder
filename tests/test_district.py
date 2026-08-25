@@ -157,6 +157,17 @@ def test_an_exception_is_a_miss_and_not_the_end_of_the_building(monkeypatch, tmp
     assert "error" not in summary["buildings"][0]
 
 
+def test_the_card_is_handed_back_before_the_next_try(monkeypatch, tmp_path):
+    """Two buildings were lost to `[CuMesh] out of memory` with all three tries
+    throwing the identical error seconds apart: the retry ran against the
+    allocator the failed attempt left behind."""
+    released = []
+    _stub(monkeypatch, [RuntimeError("[CuMesh] out of memory"), 0.9])
+    monkeypatch.setattr(D, "_release_the_card", lambda: released.append(1))
+    D.rebuild(_Scene([_plot()]), str(tmp_path), attempts=3, verbose=False)
+    assert released == [1]
+
+
 def test_a_building_that_only_ever_fails_is_recorded_and_left_alone(monkeypatch, tmp_path):
     _stub(monkeypatch, [RuntimeError("boom")] * 3)
     summary = D.rebuild(_Scene([_plot()]), str(tmp_path), attempts=3, verbose=False)
@@ -167,6 +178,57 @@ def test_a_building_that_only_ever_fails_is_recorded_and_left_alone(monkeypatch,
 def test_one_attempt_is_the_old_behaviour(monkeypatch, tmp_path):
     seen = _stub(monkeypatch, [0.4, 0.9])
     D.rebuild(_Scene([_plot()]), str(tmp_path), attempts=1, verbose=False)
+    assert len(seen) == 1
+
+
+# ---------------------------------------------------------------------------
+# Generating inside the plot rather than fitting afterwards
+# ---------------------------------------------------------------------------
+
+
+def _stub_envelope(monkeypatch):
+    """Record what the envelope route was asked for, and refuse the other one."""
+    from city_builder import portrait as portrait_module
+    from city_builder import reconstruct as reconstruct_module
+
+    seen = []
+
+    def envelope(plot, out_dir, *, image, name, mesh_options, **kwargs):
+        seen.append({"name": name, "image": image, "seed": mesh_options.seed, **kwargs})
+        return {"footprint_iou": 0.9, "glb": f"{name}.glb", "took_seconds": 1.0,
+                "voxels": 4096, "grid": 32}
+
+    def refuse(*_args, **_kwargs):
+        raise AssertionError("the massing was photographed on the envelope route")
+
+    monkeypatch.setattr(reconstruct_module, "reconstruct_in_envelope", envelope)
+    monkeypatch.setattr(reconstruct_module, "reconstruct", refuse)
+    monkeypatch.setattr(portrait_module, "render_portrait", refuse)
+    return seen
+
+
+def test_photographs_replace_the_massing_render_entirely(monkeypatch, tmp_path):
+    """Nothing is photographed and nothing is brushed up: the picture is a
+    photograph of a building, and the plot holds the shape."""
+    seen = _stub_envelope(monkeypatch)
+    summary = D.rebuild(_Scene([_plot()]), str(tmp_path), photos=["a.png"],
+                        eave_room=0.9, verbose=False)
+    assert len(seen) == 1 and seen[0]["image"] == "a.png"
+    assert seen[0]["eave_room"] == 0.9
+    assert summary["used"] == 1
+
+
+def test_the_street_takes_the_photographs_in_turn(monkeypatch, tmp_path):
+    """Assigning by area or at random clusters one material along a street."""
+    seen = _stub_envelope(monkeypatch)
+    D.rebuild(_Scene([_plot()] * 6), str(tmp_path), photos=["a.png", "b.png", "c.png"],
+              verbose=False)
+    assert [row["image"] for row in seen] == ["b.png", "c.png", "a.png"] * 2
+
+
+def test_without_photographs_nothing_changes(monkeypatch, tmp_path):
+    seen = _stub(monkeypatch, [0.93])
+    D.rebuild(_Scene([_plot()]), str(tmp_path), verbose=False)
     assert len(seen) == 1
 
 
@@ -244,3 +306,77 @@ def test_rebuild_hands_back_a_summary_that_reads_the_same_as_the_file(monkeypatc
     summary = D.rebuild(_Scene([_plot()]), str(tmp_path), verbose=False)
     with open(tmp_path / "district.json", encoding="utf-8") as handle:
         assert json.load(handle) == summary
+
+
+# ---------------------------------------------------------------------------
+# What resume owes a run that was interrupted by the card
+# ---------------------------------------------------------------------------
+
+
+def _ran(monkeypatch, tmp_path, ious, **kwargs):
+    seen = _stub(monkeypatch, ious)
+    D.rebuild(_Scene([_plot()]), str(tmp_path), verbose=False, **kwargs)
+    return seen
+
+
+def test_a_building_that_errored_is_tried_again_on_the_next_run(monkeypatch, tmp_path):
+    """A row that errored is unfinished work, not a verdict. Twenty buildings
+    were lost to the card being momentarily full, and the only way to get them
+    back was to hand-edit the ledger."""
+    _ran(monkeypatch, tmp_path, [RuntimeError("out of memory")] * 3, attempts=3)
+    seen = _ran(monkeypatch, tmp_path, [0.93], attempts=3)
+    assert len(seen) == 1, "the errored building was treated as done"
+
+
+def test_a_building_that_came_back_and_fitted_badly_is_left_alone(monkeypatch, tmp_path):
+    """That one *is* a verdict: the model returned a building, just not this
+    one, and asking again is paying for the same answer."""
+    _ran(monkeypatch, tmp_path, [0.4, 0.4, 0.4], attempts=3)
+    seen = _ran(monkeypatch, tmp_path, [0.93], attempts=3)
+    assert seen == [], "a rejected fit was paid for twice"
+
+
+def test_a_building_that_stands_is_never_paid_for_again(monkeypatch, tmp_path):
+    _ran(monkeypatch, tmp_path, [0.93])
+    assert _ran(monkeypatch, tmp_path, [0.93]) == []
+
+
+# ---------------------------------------------------------------------------
+# Which photograph a plot is built from
+# ---------------------------------------------------------------------------
+
+
+def _square(side=12.0):
+    return _plot(side, side)
+
+
+def test_a_plot_is_built_from_a_photograph_of_its_own_family():
+    photos = {"3f_compact": ["three_sq.png"], "1f_elongated": ["one_long.png"]}
+    assert D._photograph_for(photos, {**_square(), "floors": 3}, 0) == "three_sq.png"
+    assert D._photograph_for(photos, {**_plot(40.0, 10.0), "floors": 1}, 0) \
+        == "one_long.png"
+
+
+def test_the_family_is_the_storey_count_and_the_plan_shape():
+    assert D.plot_family({**_square(), "floors": 2}) == "2f_compact"
+    assert D.plot_family({**_plot(40.0, 10.0), "floors": 2}) == "2f_elongated"
+
+
+def test_within_a_family_the_plots_take_them_in_turn():
+    """Assigning by area or at random clusters one material along a street."""
+    photos = {"2f_compact": ["a.png", "b.png", "c.png"]}
+    got = [D._photograph_for(photos, {**_square(), "floors": 2}, turn)
+           for turn in range(4)]
+    assert got == ["a.png", "b.png", "c.png", "a.png"]
+
+
+def test_a_family_nobody_drew_for_keeps_the_plan_shape_over_the_storey_count():
+    """The height is what the envelope is about to impose anyway; the plan
+    shape is what the facade has to stretch over."""
+    photos = {"1f_elongated": ["long.png"], "7f_compact": ["square.png"]}
+    got = D._photograph_for(photos, {**_plot(40.0, 10.0), "floors": 7}, 0)
+    assert got == "long.png"
+
+
+def test_a_plain_list_is_still_a_family_of_one():
+    assert D._photograph_for(["a.png", "b.png"], {"floors": 3}, 1) == "b.png"

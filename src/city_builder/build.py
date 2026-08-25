@@ -68,6 +68,7 @@ def build_city(
     extend_options: ExtendOptions | None = None,
     cover_options=None,
     fence_options=None,
+    furniture_options=None,
     verbose: bool = True,
 ) -> BuildResult:
     """Read a map and produce every surface, without touching Blender.
@@ -113,6 +114,9 @@ def build_city(
     clipped = clip_crosswalks(groups, surface_options.crosswalk_lift
                               if surface_options else SurfaceOptions().crosswalk_lift)
     buried = clip_curbs(groups)
+    # Kept before the clip: a walkway is a ribbon here and a mesh afterwards,
+    # and the furniture needs to know which of its two bounds is the kerb.
+    footways = list(groups.get("Walkways", ()))
     paved_over = clip_walkways(groups)
 
     stats = {name: len(shapes) for name, shapes in groups.items()}
@@ -288,6 +292,24 @@ def build_city(
                           f"{railings['runs']} run(s), {railings['posts']} post(s) — "
                           f"{railings['shoreline_runs']} along water")
 
+        # Poles and trees go on the pavement, which is why they are here and
+        # not in the map: the survey says where people walk, and this stands
+        # the things that make it read as a street on top. A conditioned
+        # generator cannot add either — the depth pass says the kerb is beside
+        # a flat wall, and a class render that never names a pole is a class
+        # render that forbids one.
+        if footways:
+            from . import furniture as furniture_module
+
+            street = furniture_module.build(footways, options=furniture_options)
+            for name in ("Poles", "Trees", "TreeTrunks"):
+                if name in street:
+                    groups[name] = [street[name]]
+            stats["furniture"] = street["stats"]
+            if verbose and any(street["stats"].values()):
+                print(f"[build] street furniture: {street['stats']['poles']} pole(s), "
+                      f"{street['stats']['trees']} tree(s)")
+
         # An elevated lanelet is surveyed as a driving surface and nothing
         # else: no slab, no soffit, no columns. Which *parts* of it are a bridge
         # is decided by clearance to the terrain, per cross-section — a ramp is
@@ -329,14 +351,18 @@ def build_city(
         print(f"[build] road infill: {patched} patch(es), {patched_area:.0f} m2 of gap "
               f"between lanelets closed")
 
-        if verbose:
-            heights = [p["height"] for p in plots]
-            span = f"{min(heights):.0f}-{max(heights):.0f} m" if heights else "none"
-            floors = sorted({p["floors"] for p in plots})
-            print(f"[build] buildings: {len(built['Buildings'])} on the open ground, {span} tall")
-            if floors:
-                print(f"[build] floor counts: {floors[0]}-{floors[-1]} "
-                      f"({len(floors)} distinct, one facade sheet family each)")
+    # Not nested under the infill report, and not reading `built`: this ran only
+    # when a road happened to need patching, and crashed on `built` whenever it
+    # ran without buildings — which is every `city-builder drive`.
+    if verbose and plots:
+        heights = [p["height"] for p in plots]
+        span = f"{min(heights):.0f}-{max(heights):.0f} m" if heights else "none"
+        floors = sorted({p["floors"] for p in plots})
+        print(f"[build] buildings: {len(groups.get('Buildings', []))} on the open ground, "
+              f"{span} tall")
+        if floors:
+            print(f"[build] floor counts: {floors[0]}-{floors[-1]} "
+                  f"({len(floors)} distinct, one facade sheet family each)")
 
     from . import markings as markings_module
 
@@ -567,7 +593,8 @@ def build_city_from_config(input_path: str, config, *, buildings: bool = False,
                            ref_lat: float | None = None, ref_lon: float | None = None,
                            projector: str = "utm", z_datum: float | None = None,
                            z_offset: float = 0.0, cover_options=None,
-                           fence_options=None, verbose: bool = True) -> BuildResult:
+                           fence_options=None,
+    furniture_options=None, verbose: bool = True) -> BuildResult:
     """:func:`build_city`, with every option group taken from a
     :class:`city_builder.config.CityConfig`.
 
@@ -596,12 +623,19 @@ def render_drive(result: BuildResult, input_path: str, scene_path: str, output_p
                  eye_height: float = 1.4, look_ahead: float = 18.0, lens: float = 30.0,
                  resolution: tuple[int, int] = (1280, 720), samples: int = 32,
                  engine: str = "eevee", route_seed: int = 0,
+                 depth_dir: str | None = None, cameras_path: str | None = None,
+                 segmentation_dir: str | None = None,
                  verbose: bool = True) -> str | None:
     """Drive a camera through a built scene and render it.
 
     The route comes from the map rather than from the scene, because the scene
     only kept the surfaces. Returns the video path, or None if the map has no
     drivable route in it.
+
+    ``depth_dir`` and ``cameras_path`` add what a depth-conditioned video model
+    and anything distilling its output need: metric depth per frame and the
+    camera that saw it. Both are measured off this scene rather than estimated
+    from the video, which is the one advantage a synthetic drive has.
     """
     import bpy
 
@@ -630,10 +664,42 @@ def render_drive(result: BuildResult, input_path: str, scene_path: str, output_p
     if not any(obj.type == "LIGHT" for obj in bpy.data.objects):
         scene_module.sunlit()
     scene_module.animate_camera(path, lens=lens)
-    return scene_module.render_animation(
+
+    if cameras_path:
+        from . import conditioning
+
+        conditioning.write_cameras(
+            cameras_path,
+            conditioning.cameras_along(len(path), resolution[0], resolution[1]),
+            extra={"fps": fps, "lens_mm": lens, "map": os.path.abspath(input_path),
+                   "scene": os.path.abspath(scene_path)})
+        if verbose:
+            print(f"[drive] wrote {len(path)} camera pose(s) to {cameras_path}")
+
+    written = scene_module.render_animation(
         output_path, frames=len(path), fps=fps, resolution=resolution,
         samples=samples, engine="CYCLES" if engine == "cycles" else "BLENDER_EEVEE",
         verbose=verbose)
+
+    # Each control pass reopens the file: painting distance or identity over
+    # every material is destructive, and the beauty render has to happen first.
+    # The camera is keyed from the same path each time, so frame n is frame n in
+    # all of them.
+    for wanted, render_pass, label in (
+            (depth_dir, "render_depth", "depth"),
+            (segmentation_dir, "render_segmentation", "segmentation")):
+        if not wanted:
+            continue
+        from . import conditioning
+
+        bpy.ops.wm.open_mainfile(filepath=os.path.abspath(scene_path))
+        scene_module.animate_camera(path, lens=lens)
+        getattr(conditioning, render_pass)(wanted, frames=len(path),
+                                           resolution=resolution, verbose=verbose)
+        if verbose:
+            print(f"[drive] wrote {len(path)} {label} frame(s) to {wanted}")
+
+    return written
 
 
 def write_manifest(result: BuildResult, path: str) -> None:
@@ -723,6 +789,8 @@ def build_scene(result: BuildResult, *, blend: str | None = None, glb: str | Non
                 ground_texture: str | None = None, tile_metres: float = 12.0,
                 road_tile_metres: float | None = None,
                 roof_texture: str | None = None, roof_tile_metres: float = 3.0,
+                foliage_texture: str | None = None, foliage_tile_metres: float = 1.2,
+                bark_texture: str | None = None, bark_tile_metres: float = 0.5,
                 facade_dir: str | None = None, road_texture: str | None = None,
                 marking_options: MarkingOptions | None = None,
                 cover_options=None, cover_path: str | None = None,
@@ -803,6 +871,28 @@ def build_scene(result: BuildResult, *, blend: str | None = None, glb: str | Non
         if verbose:
             print(f"[scene] Roofs: tiled {os.path.basename(roof_texture)} every "
                   f"{roof_tile_metres:g} m")
+
+    if foliage_texture:
+        # Tiled small. A canopy is a lump a couple of metres across and the leaf
+        # texture has to read as leaves at arm's length from a pavement, not as
+        # a green tarpaulin; at the roof's three metres one leaf covers a whole
+        # tree.
+        trees = objects.get("Trees")
+        if trees is not None:
+            scene.apply_tiled_texture(trees, foliage_texture, foliage_tile_metres)
+            if verbose:
+                print(f"[scene] Trees: tiled {os.path.basename(foliage_texture)} "
+                      f"every {foliage_tile_metres:g} m")
+
+    if bark_texture:
+        # Half a metre: a trunk is a third of that across, so the tile has to
+        # be small enough that a fissure is a fissure rather than a stripe.
+        trunks = objects.get("TreeTrunks")
+        if trunks is not None:
+            scene.apply_tiled_texture(trunks, bark_texture, bark_tile_metres)
+            if verbose:
+                print(f"[scene] TreeTrunks: tiled {os.path.basename(bark_texture)} "
+                      f"every {bark_tile_metres:g} m")
 
     if cover_options is not None:
         from . import cover as cover_module

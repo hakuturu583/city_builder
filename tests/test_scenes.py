@@ -177,3 +177,55 @@ def test_floor_counts_are_reported_because_sheets_are_drawn_per_floor_count():
 
 def test_no_buildings_is_zero_not_an_error():
     assert scenes.building_report(_result()) == {"buildings": 0}
+
+
+def test_every_build_group_has_a_carla_name_and_none_reads_as_a_lamp():
+    """The FBX carries its semantics in mesh names, so the names are contract.
+
+    CARLA's importer substring-matches RoadRunner's tags (SSTags.h), files
+    unmatched meshes under Terrain, and treats any name containing "light" or
+    "sign" as a lamp or a traffic sign. All three behaviours are things a
+    rename can silently break.
+    """
+    from city_builder.classes import CLASSES
+    from city_builder.scene import AS_CARLA, carla_name
+
+    for group in CLASSES:
+        name = carla_name(group)
+        lowered = name.lower()
+        assert "light" not in lowered and "sign" not in lowered
+        assert group in name, "keep the group readable in the suffix"
+
+    # The drivable family must hit CARLA's road tags exactly.
+    for group in ("Roads", "Junctions", "Crosswalks", "RoadInfill"):
+        assert "Road_Road" in AS_CARLA[group]
+    for group in ("LaneMarkings", "StopLines", "CrosswalkStripes"):
+        assert "Road_Marking" in AS_CARLA[group]
+    assert "Road_Curb" in AS_CARLA["Curbs"]
+    assert "Road_Sidewalk" in AS_CARLA["Walkways"]
+    assert AS_CARLA["Ground"].startswith("Terrain")
+
+
+def test_the_fbx_export_leaves_the_scene_named_as_it_was():
+    """The rename is for the file, not the scene: later stages look objects up
+    by their build-group names, and an export that left `Road_Road_Roads`
+    behind would break the first one that does."""
+    import bpy
+
+    from city_builder import scene as S
+
+    bpy.ops.wm.read_homefile(use_empty=True)
+    mesh = bpy.data.meshes.new("Roads_Mesh")
+    obj = bpy.data.objects.new("Roads_Mesh", mesh)
+    obj["cb_class"] = "Roads"
+    bpy.context.collection.objects.link(obj)
+
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as d:
+        S.export_fbx(f"{d}/city.fbx")
+        assert obj.name == "Roads_Mesh", "the scene keeps its own names"
+        # and the file got the CARLA one
+        with open(f"{d}/city.fbx", "rb") as handle:
+            raw = handle.read()
+        assert b"Road_Road_Roads" in raw

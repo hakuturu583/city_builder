@@ -218,7 +218,9 @@ def rebuild(scene, out_dir: str, *, buildings: list[int] | None = None,
             brush_up: float = 0.55, resolution: str = "512", seed: int = 0,
             negative: str = DEFAULT_NEGATIVE,
             keep_below: float = 0.80, attempts: int = 3, resume: bool = True,
-            marking_options=None, verbose: bool = True) -> dict[str, Any]:
+            marking_options=None, photos: list[str] | None = None,
+            eave_room: float | None = None, roof_room: float | None = None,
+            verbose: bool = True) -> dict[str, Any]:
     """Reconstruct a scene's buildings and write the models and the ledger.
 
     Writes ``<name>.png`` (the massing photographed), ``<name>_styled.png``
@@ -237,6 +239,16 @@ def rebuild(scene, out_dir: str, *, buildings: list[int] | None = None,
     is the one kept. It also covers the other kind of failure — an exception
     out of the pipeline, which on a run this long is usually the card being
     momentarily out of memory rather than anything about this building.
+
+    ``photos`` switches the whole street to the envelope route. Given a list of
+    isolated building photographs — :func:`city_builder.reconstruct.photographs`
+    draws them — each plot's own prism becomes the occupancy grid the mesh is
+    generated in, and the photograph is asked only for the material. Nothing is
+    photographed and nothing is brushed up, so ``facade_dir``, ``roof_texture``,
+    ``style``, ``brush_up`` and ``negative`` are unused; the plots take the
+    photographs in turn, which spreads the materials across the street rather
+    than clustering them, and ``eave_room`` is how much room in plan the roof is
+    allowed beyond the walls.
     """
     # Blender first: it brings its own numpy, and torch is content with that
     # while the reverse can leave one of them unable to load its own C module.
@@ -258,9 +270,17 @@ def rebuild(scene, out_dir: str, *, buildings: list[int] | None = None,
     ledger_path = os.path.join(out_dir, "district.json")
     done: dict[int, Rebuilt] = {}
     if resume and os.path.exists(ledger_path):
-        done = {row.building: row for row in District.read(ledger_path).buildings}
-        if verbose and done:
-            print(f"[district] resuming: {len(done)} building(s) already modelled")
+        was = District.read(ledger_path).buildings
+        # A row that *errored* is unfinished work; a row that came back and
+        # fitted badly is a verdict. Resume keeps the verdicts and retries the
+        # accidents — otherwise a run that lost twenty buildings to the card
+        # being momentarily full has lost them for good, and the only way to
+        # get them back is to hand-edit the ledger. Which is what happened.
+        done = {row.building: row for row in was if row.used or row.error is None}
+        if verbose and was:
+            again = len(was) - len(done)
+            print(f"[district] resuming: {len(done)} building(s) already modelled"
+                  + (f", {again} to try again" if again else ""))
 
     options = portrait_module.PortraitOptions()
     started = time.time()
@@ -270,9 +290,13 @@ def rebuild(scene, out_dir: str, *, buildings: list[int] | None = None,
             ledger.buildings.append(done[index])
             continue
         name = f"b{index:04d}"
-        strength = licence(plots[index], brush_up)
+        # Nothing is brushed up on the envelope route — there is no render to
+        # brush up — so the ledger says so rather than recording a licence that
+        # was never spent.
+        strength = 0.0 if photos else licence(plots[index], brush_up)
         row = Rebuilt(building=index, area_m2=plots[index]["area"],
-                      roof=plots[index].get("roof"), brush_up=strength)
+                      roof=plots[index].get("roof"),
+                      brush_up=None if photos else strength)
 
         # The massing render is deterministic, so it is shot once and the tries
         # differ in what the image model and the mesh sampler make of it.
@@ -281,27 +305,35 @@ def rebuild(scene, out_dir: str, *, buildings: list[int] | None = None,
         for attempt in range(max(1, attempts)):
             draw = seed + index + attempt * 10_007  # coprime with anything here
             try:
-                if shot is None:
-                    shot = portrait_module.render_portrait(
-                        scene, index, os.path.join(out_dir, f"{name}.png"), options=options,
-                        facade_dir=facade_dir, roof_texture=roof_texture,
-                        roof_tile_metres=roof_tile_metres,
-                        marking_options=marking_options, verbose=False)
-                report = reconstruct_module.reconstruct(
-                    plots[index], out_dir, image=shot["image"],
-                    # Each try writes its own mesh, and the row that wins
-                    # carries the paths of the one that won. Renaming the
-                    # winner over the loser instead would leave a ledger and a
-                    # directory that disagree if the run is interrupted.
-                    name=name if attempt == 0 else f"{name}_t{attempt}",
-                    mesh_options=reconstruct_module.MeshOptions(
-                        seed=draw, pipeline_type=resolution, texture_size=1024,
-                        decimation_target=80_000, tex_guidance=3.0),
-                    restyle_prompt=style,
-                    restyle_options=(reconstruct_module.RestyleOptions(strength=strength,
-                                                                      seed=draw,
-                                                                      negative=negative)
-                                     if strength > 0 else None))
+                # Each try writes its own mesh, and the row that wins carries
+                # the paths of the one that won. Renaming the winner over the
+                # loser instead would leave a ledger and a directory that
+                # disagree if the run is interrupted.
+                mesh_name = name if attempt == 0 else f"{name}_t{attempt}"
+                mesh_options = reconstruct_module.MeshOptions(
+                    seed=draw, pipeline_type=resolution, texture_size=1024,
+                    decimation_target=80_000, tex_guidance=3.0)
+                if photos:
+                    report = reconstruct_module.reconstruct_in_envelope(
+                        plots[index], out_dir,
+                        image=_photograph_for(photos, plots[index], count),
+                        name=mesh_name, mesh_options=mesh_options,
+                        **({} if eave_room is None else {"eave_room": eave_room}),
+                        **({} if roof_room is None else {"roof_room": roof_room}))
+                else:
+                    if shot is None:
+                        shot = portrait_module.render_portrait(
+                            scene, index, os.path.join(out_dir, f"{name}.png"),
+                            options=options, facade_dir=facade_dir,
+                            roof_texture=roof_texture,
+                            roof_tile_metres=roof_tile_metres,
+                            marking_options=marking_options, verbose=False)
+                    report = reconstruct_module.reconstruct(
+                        plots[index], out_dir, image=shot["image"], name=mesh_name,
+                        mesh_options=mesh_options, restyle_prompt=style,
+                        restyle_options=(reconstruct_module.RestyleOptions(
+                            strength=strength, seed=draw, negative=negative)
+                            if strength > 0 else None))
                 got = {k: v for k, v in report.items() if k != "source"}
             except Exception as error:  # noqa: BLE001 - one building must not stop a street
                 # A generative model has failure modes a caller cannot
@@ -309,6 +341,7 @@ def rebuild(scene, out_dir: str, *, buildings: list[int] | None = None,
                 # again, and if that is the last try leave the massing alone
                 # and carry on. What matters is that the ledger says so.
                 got = {"error": f"{type(error).__name__}: {error}"}
+                _release_the_card()
             if best is None or got.get("footprint_iou", 0.0) > best.get("footprint_iou", 0.0):
                 best = got
             if best.get("footprint_iou", 0.0) >= keep_below:
@@ -330,6 +363,70 @@ def rebuild(scene, out_dir: str, *, buildings: list[int] | None = None,
         ledger.write(ledger_path)
 
     return ledger.write(ledger_path)
+
+
+def plot_family(plot: dict[str, Any]) -> str:
+    """Which family of photographs a plot belongs to.
+
+    The two things about the shape the picture still has to agree with, because
+    the envelope decides the shape and the picture decides everything else. A
+    bungalow photographed for a three-storey plot comes back nine metres tall,
+    one row of windows stretched over three; a square house photographed for a
+    5:1 plot comes back as a railway carriage — measured, 0.996, 0.888 and
+    0.807 of footprint IoU at 1:1, 3:1 and 5:1 from the same picture.
+    """
+    from .reconstruct import plan_dimensions, proportion_of
+
+    floors = int(plot.get("floors") or 0)
+    ratio = None
+    if plot.get("footprint"):
+        long_side, short_side = plan_dimensions(plot["footprint"])
+        ratio = long_side / max(short_side, 1e-6)
+    return f"{floors}f_{proportion_of(ratio)}"
+
+
+def _photograph_for(photos, plot: dict[str, Any], turn: int) -> str:
+    """Which of the photographs this plot is built from.
+
+    Keyed by :func:`plot_family` when the caller supplied families. Within one
+    the plots take the pictures in turn, which spreads the materials along a
+    street rather than clustering them. A plain list is still accepted, and is
+    then a family of one.
+    """
+    if not isinstance(photos, dict):
+        return photos[turn % len(photos)]
+
+    wanted = plot_family(plot)
+    family = photos.get(wanted)
+    if not family:
+        # Nobody drew for this combination. Prefer the same plan shape at
+        # another storey count over the same storey count at another shape:
+        # the height is what the envelope is about to impose anyway.
+        shape = wanted.split("_", 1)[1]
+        floors = int(wanted.split("f_", 1)[0])
+        same_shape = {int(k.split("f_", 1)[0]): v for k, v in photos.items()
+                      if k.endswith(shape)}
+        pool = same_shape or {int(k.split("f_", 1)[0]): v for k, v in photos.items()}
+        family = pool[min(pool, key=lambda n: (abs(n - floors), n))]
+    return family[turn % len(family)]
+
+
+def _release_the_card() -> None:
+    """Hand back whatever the failed try was holding, before the next one.
+
+    Most of what goes wrong here is memory, and a retry that starts against the
+    allocator the last attempt left behind fails the same way: two buildings in
+    a run were lost to ``[CuMesh] out of memory`` with all three tries throwing
+    the identical error within seconds of each other. The exception unwinds the
+    Python references but nothing returns the caching allocator's blocks, and
+    the meshing stage wants a large contiguous one.
+    """
+    try:
+        import torch
+    except ImportError:  # a run with no model stack cannot have run out of its memory
+        return
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
 
 
 def _turn(radians: float):
