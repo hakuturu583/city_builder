@@ -42,6 +42,31 @@ SPLAT_FIELDS = (
 )
 
 
+def look_at_opencv(eye, target, up=(0.0, 0.0, 1.0)) -> np.ndarray:
+    """A world-to-camera matrix in the convention this package renders in.
+
+    OpenCV: +z forward, y down. Worth having in one place, because the
+    alternative is the one everybody writes from memory — OpenGL's -z forward,
+    y up — and it does not fail loudly. Handed to gsplat it renders an empty
+    frame; handed to nvdiffrast it renders garbage; and either way the mistake
+    reads as a broken camera rather than as a convention.
+    """
+    eye = np.asarray(eye, dtype=float)
+    target = np.asarray(target, dtype=float)
+    up = np.asarray(up, dtype=float)
+    forward = target - eye
+    forward /= np.linalg.norm(forward)
+    if abs(float(np.dot(forward, up))) > 0.99:      # looking along the up axis
+        up = np.array([0.0, 1.0, 0.0])
+    right = np.cross(forward, up)
+    right /= np.linalg.norm(right)
+    down = np.cross(forward, right)
+    cam_to_world = np.eye(4)
+    cam_to_world[:3, :3] = np.stack([right, down, forward], axis=1)
+    cam_to_world[:3, 3] = eye
+    return np.linalg.inv(cam_to_world).astype(np.float32)
+
+
 def read_splats(path: str) -> dict[str, np.ndarray]:
     """A splat ply as its raw stored fields — logs and logits, not metres."""
     from plyfile import PlyData
