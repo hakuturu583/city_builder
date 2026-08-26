@@ -423,13 +423,19 @@ def from_map(ll2, projector, lmap, frame, options: ExtendOptions | None = None,
     from . import lanelet as ll
 
     convert = converter or ll.PointConverter(ll2, projector, frame)
+    # Pavements go out with the roads they belong to. Extending the
+    # carriageway alone leaves the footway ending where the survey ended,
+    # which reads as a pavement that simply stops, and street furniture has
+    # nowhere to stand past that point.
+    subtypes = ll.PAVED_SUBTYPES
     bounds: dict[int, tuple[list[Point], list[Point]]] = {}
     for lanelet in lmap.laneletLayer:
-        if ll.attributes(lanelet).get("subtype") not in ll.ROAD_SUBTYPES:
+        if ll.attributes(lanelet).get("subtype") not in subtypes:
             continue
         left, right = lanelet.leftBound, lanelet.rightBound
         if len(left) < 2 or len(right) < 2:
             continue
         bounds[lanelet.id] = (convert.polyline(left), convert.polyline(right))
 
-    return plan(bounds, ll.lanelet_end_keys(lmap), ll.lanelet_end_points(lmap), options)
+    return plan(bounds, ll.lanelet_end_keys(lmap, subtypes),
+                ll.lanelet_end_points(lmap, subtypes), options)

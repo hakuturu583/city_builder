@@ -8,6 +8,13 @@ from .frame import LocalFrame
 
 ROAD_SUBTYPES = ("road", "road_shoulder", "highway")
 
+#: Everything paved that a map cut through, so everything that has to be run
+#: back out to the edge together. A carriageway extended without its pavement
+#: is a street that grows a footway at the junction and loses it fifteen metres
+#: later — measured on the T-junction map, 741 m2 of road against 341 m2 of
+#: walkway, the pavement stopping exactly where the survey did.
+PAVED_SUBTYPES = (*ROAD_SUBTYPES, "walkway")
+
 
 def _import_lanelet2():
     try:

@@ -144,9 +144,16 @@ def extract(
         else:
             continue
 
-        # Only a road's bounds are continued: a crossing or a footway that
-        # happens to end on the same point is not the thing running off the map.
-        read = polyline if subtype in road_subtypes else convert.polyline
+        # Roads and the pavements beside them are continued together; a
+        # crossing is not, because a crosswalk that happens to end on the same
+        # point is not the thing running off the map. This used to exclude
+        # footways for that reason, from when the plan held road extensions
+        # only and a walkway sharing an end would have inherited a road's
+        # continuation. The plan now computes a walkway's own, and without this
+        # the pavement stops where the survey did while the carriageway runs on
+        # — measured on the T-junction, 742 m2 of road against 341 m2 of
+        # walkway, and a street with a footway at the junction and none beyond.
+        read = polyline if subtype in (*road_subtypes, "walkway") else convert.polyline
         paired = pair_bounds(
             read(lanelet.leftBound),
             read(lanelet.rightBound),

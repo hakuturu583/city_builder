@@ -220,3 +220,41 @@ def test_a_polyline_touching_nothing_comes_back_unchanged():
     plan = E.Plan((0, 0, 1, 1), {7: [(1.0, 0.0, 0.0)]}, {})
     line = [(0.0, 0.0, 0.0), (0.5, 0.0, 0.0)]
     assert plan.extended(line, 1, 2) == line
+
+
+def test_the_pavement_runs_off_the_edge_with_the_road_it_belongs_to():
+    """A carriageway extended alone leaves its footway where the survey stopped.
+
+    Measured on the T-junction map: 741 m2 of road against 341 m2 of walkway,
+    the road reaching x -64.7..61.7 and the pavement stopping at -34.8..31.8 —
+    a street that has a footway at the junction and none fifteen metres later,
+    with nowhere for a bin or a bollard to stand beyond it.
+    """
+    from city_builder.lanelet import PAVED_SUBTYPES, ROAD_SUBTYPES
+
+    assert "walkway" in PAVED_SUBTYPES
+    assert set(ROAD_SUBTYPES) <= set(PAVED_SUBTYPES)
+
+
+def test_a_walkway_stub_is_planned_like_any_other():
+    """The planner is told about pavements, so it extends them too.
+
+    Nothing about `plan` knows what a lanelet is *for* — it is given bounds and
+    end ids — so the only thing that decided pavements were left behind was the
+    filter that never passed them in.
+    """
+    from city_builder.extend import ExtendOptions, plan
+
+    # A short road and the pavement beside it, both ending in mid-air.
+    road = ([(0.0, 0.0, 0.0), (20.0, 0.0, 0.0)], [(0.0, 3.5, 0.0), (20.0, 3.5, 0.0)])
+    walk = ([(0.0, 3.8, 0.0), (20.0, 3.8, 0.0)], [(0.0, 5.8, 0.0), (20.0, 5.8, 0.0)])
+    bounds = {1: road, 2: walk}
+    ends = [(1, frozenset((10, 11)), frozenset((12, 13))),
+            (2, frozenset((20, 21)), frozenset((22, 23)))]
+    points = {(1, "start"): (10, 11), (1, "end"): (12, 13),
+              (2, "start"): (20, 21), (2, "end"): (22, 23)}
+
+    made = plan(bounds, ends, points, ExtendOptions(margin=25.0))
+    lengthened = {pid for pid, continuation in made.points.items() if continuation}
+    assert lengthened & {12, 13}        # the road went out to the edge
+    assert lengthened & {22, 23}        # and so did the pavement beside it
