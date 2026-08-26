@@ -193,6 +193,55 @@ def seat_inside(vertices, footprint, *, tolerance: float = 0.02,
                     "gave_up": bool(low <= floor + 1e-6)}
 
 
+def plan_hull(points, *, keep: float = 99.7, stride: int = 20):
+    """A building's outline in plan, robust to the strays a cloud carries.
+
+    The hull of *every* splat is the hull of the worst one. This takes the core
+    by percentile first, and then only every ``stride``-th point, because a
+    convex hull over a million points is slow and over fifty thousand is the
+    same answer.
+    """
+    from shapely.geometry import MultiPoint
+
+    plan = np.asarray(points, dtype=float)[:, :2]
+    low = np.percentile(plan, 100 - keep, axis=0)
+    high = np.percentile(plan, keep, axis=0)
+    core = plan[(plan[:, 0] >= low[0]) & (plan[:, 0] <= high[0]) &
+                (plan[:, 1] >= low[1]) & (plan[:, 1] <= high[1])]
+    return MultiPoint([tuple(p) for p in core[::stride]]).convex_hull
+
+
+def interference(outlines: dict[str, Any], carriageway=None) -> dict[str, Any]:
+    """What a placement is actually not allowed to do.
+
+    The footprint line is a *specification of where a building goes*, not a
+    wall, and treating it as one costs size for nothing: measured over sixteen
+    buildings, a median of 0.60 m past the line, and — because plots have room
+    around them — **zero** overlap with a neighbour and **zero** intrusion into
+    the carriageway. Shrinking them to the line took up to 14 % off buildings
+    that were harming nothing (user's call, 2026-08-26: 「はみ出しても被って
+    なきゃいい」).
+
+    So this is the test that decides, and :func:`seat_inside` is the remedy for
+    when it fails rather than a step that always runs.
+    """
+    import itertools
+
+    names = sorted(outlines)
+    overlaps = [(round(outlines[a].intersection(outlines[b]).area, 3), a, b)
+                for a, b in itertools.combinations(names, 2)
+                if outlines[a].intersects(outlines[b])]
+    overlaps = [row for row in overlaps if row[0] > 0]
+    intrusions = []
+    if carriageway is not None:
+        intrusions = [(round(outlines[n].intersection(carriageway).area, 3), n)
+                      for n in names if outlines[n].intersects(carriageway)]
+        intrusions = [row for row in intrusions if row[0] > 0]
+    return {"overlaps": sorted(overlaps, reverse=True),
+            "intrusions": sorted(intrusions, reverse=True),
+            "clear": not overlaps and not intrusions}
+
+
 def largest_that_fits(points, plot_width: float, plot_depth: float,
                       *, steps: int = 180) -> list[tuple[float, float]]:
     """``(scale, yaw)`` for every half-turn, biggest first.
