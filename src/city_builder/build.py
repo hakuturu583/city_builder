@@ -480,13 +480,20 @@ def clip_walkways(groups: dict[str, list]) -> float:
 
 def clip_curbs(groups: dict[str, list], probe: float = 0.6,
                shortest: float = 1.5) -> int:
-    """Drop the parts of a kerb line that have carriageway on both sides.
+    """Drop the parts of a kerb line that have *carriageway* on both sides.
 
-    A road_border is only a kerb where something stops at it. Measured on this
+    A road_border is only a kerb where something changes at it. Measured on this
     map, 689 of 8055 kerb vertices had lanelet surface on either side of them —
     a lane divider, a give-way line, the seam between a carriageway and its
     slip road — and standing those up puts a 15 cm wall down the middle of the
     road for traffic to drive through.
+
+    The test is what is on each side, not whether *something* is. A kerb's whole
+    job is to be the step between a carriageway and a pavement, so a border with
+    road on one side and footway on the other is exactly the thing to keep — and
+    testing only for "paved on both sides" deleted every one of them the moment
+    walkways were switched on: `Curbs: 0`, 394 vertices dropped, and a street
+    whose pavement met its road at a 3 cm lip.
     """
     import numpy as np
     from shapely.geometry import Point as ShapelyPoint
@@ -497,12 +504,15 @@ def clip_curbs(groups: dict[str, list], probe: float = 0.6,
     from .viaduct import _footprints, polyline_length, runs_of
 
     curbs = groups.get("Curbs")
-    surfaces = [shape for name in ("Roads", "Junctions", "Crosswalks", "Walkways")
-                for shape in groups.get(name, ()) if hasattr(shape, "ring")]
-    if not curbs or not surfaces:
+    driven = [shape for name in ("Roads", "Junctions", "Crosswalks")
+              for shape in groups.get(name, ()) if hasattr(shape, "ring")]
+    walked = [shape for shape in groups.get("Walkways", ()) if hasattr(shape, "ring")]
+    if not curbs or not driven:
         return 0
 
-    covered = prep(unary_union([p.buffer(probe / 2.0) for p in _footprints(surfaces, None)]))
+    covered = prep(unary_union([p.buffer(probe / 2.0) for p in _footprints(driven, None)]))
+    footway = (prep(unary_union([p.buffer(probe / 2.0) for p in _footprints(walked, None)]))
+               if walked else None)
 
     kept, dropped = [], 0
     for curb in curbs:
@@ -514,11 +524,21 @@ def clip_curbs(groups: dict[str, list], probe: float = 0.6,
         normal = np.stack([-step[:, 1], step[:, 0]], axis=1)
         normal /= np.linalg.norm(normal, axis=1, keepdims=True) + 1e-12
 
-        edge = [
-            not (covered.contains(ShapelyPoint(*(p + n * probe)))
-                 and covered.contains(ShapelyPoint(*(p - n * probe))))
-            for p, n in zip(points, normal)
-        ]
+        edge = []
+        for point, direction in zip(points, normal):
+            one = ShapelyPoint(*(point + direction * probe))
+            other = ShapelyPoint(*(point - direction * probe))
+            # Carriageway on both sides is a line down the middle of a road.
+            # Carriageway on one and anything else on the other — a pavement,
+            # or nothing at all — is a kerb.
+            edge.append(not (covered.contains(one) and covered.contains(other)))
+        if footway is not None:
+            for index, (point, direction) in enumerate(zip(points, normal)):
+                one = ShapelyPoint(*(point + direction * probe))
+                other = ShapelyPoint(*(point - direction * probe))
+                if (covered.contains(one) and footway.contains(other)) or \
+                   (covered.contains(other) and footway.contains(one)):
+                    edge[index] = True
         for start, end in runs_of(edge):
             if polyline_length(base[start:end + 1]) < shortest:
                 continue
